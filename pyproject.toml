@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mavali-loop"
+version = "0.1.0"
+description = "Reusable bounded autonomous Codex task runner for repo-scoped campaigns"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+mavali-loop = "mavali_loop.runner:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+packages = ["mavali_loop"]
