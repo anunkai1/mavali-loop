@@ -1,0 +1,114 @@
+{
+  "campaign_id": "server3_dream_loop_spec_hardening_may_2026",
+  "title": "Server3 Dream Loop Spec Hardening",
+  "summary": "Tighten the dream-loop spec into an implementation-safe design by normalizing the structured-truth-first model, defining the registry shape and initial checks, separating truth/health/run state, and removing remaining ambiguities with explicit verification after each task.",
+  "repo_root": "/home/architect/matrix",
+  "default_max_attempts_per_task": 4,
+  "commit_prefix": "Mavali Loop",
+  "notify_prefix": "MAVALI_LOOP_NOTIFY",
+  "allowed_dirty_paths": [
+    ".state"
+  ],
+  "legacy_state_dirs": [
+    "${ROOT}/.state/server3-dream-loop-spec-hardening",
+    "/var/lib/server3-dream-loop-spec-hardening"
+  ],
+  "tasks": [
+    {
+      "task_id": "normalize_structured_truth_first_model",
+      "title": "Normalize structured-truth-first architecture",
+      "summary": "Make the dream-loop spec consistently treat structured machine truth as primary and human-readable summaries as secondary rendered outputs, without lingering summary-first phrasing.",
+      "guidance": "Keep the architecture explicit: real system state feeds structured truth state first, then human-readable outputs are rendered or refreshed from that state. Remove wording that suggests human summary files are still the main thing being aligned.",
+      "target_paths": [
+        "docs/specs/server3-dream-loop.md"
+      ],
+      "verification_commands": [
+        [
+          "python3",
+          "-c",
+          "from pathlib import Path; text=Path('${REPO_ROOT}/docs/specs/server3-dream-loop.md').read_text(encoding='utf-8'); banned=['compare observed truth against declared truth','saved summary truth']; missing=['latest_truth_state.json','latest_health_state.json','secondary rendered explanation']; assert all(item not in text for item in banned), text; assert all(item in text for item in missing), text"
+        ]
+      ]
+    },
+    {
+      "task_id": "define_registry_schema_strictly",
+      "title": "Define the check registry schema strictly",
+      "summary": "Replace the loose registry field description with a strict schema that defines exact fields and closed allowed value sets where possible.",
+      "guidance": "Do not leave fields like trigger, inputs, mismatch_rule, or correction_target as free-form concepts. Spell out the literal field set and the allowed kinds of values so two different implementers cannot interpret the registry differently.",
+      "target_paths": [
+        "docs/specs/server3-dream-loop.md"
+      ],
+      "verification_commands": [
+        [
+          "python3",
+          "-c",
+          "from pathlib import Path; text=Path('${REPO_ROOT}/docs/specs/server3-dream-loop.md').read_text(encoding='utf-8'); required=['allowed trigger types','allowed input types','allowed correction targets']; assert all(item in text.lower() for item in required), text"
+        ]
+      ]
+    },
+    {
+      "task_id": "define_first_concrete_checks_table",
+      "title": "Define the first concrete checks table",
+      "summary": "Add the initial real checks for the dream loop with exact inputs, trigger behavior, mismatch meaning, and correction destinations.",
+      "guidance": "Turn the abstract check-registry concept into a concrete v1 checks table. Include the checks that already emerged from the design discussion, such as truth fingerprint, runtime manifest versus status, policy watch behavior, Telegram context routing, and runtime observer truth.",
+      "target_paths": [
+        "docs/specs/server3-dream-loop.md"
+      ],
+      "verification_commands": [
+        [
+          "python3",
+          "-c",
+          "from pathlib import Path; text=Path('${REPO_ROOT}/docs/specs/server3-dream-loop.md').read_text(encoding='utf-8'); required=['truth_files_fingerprint','runtime_manifest_vs_status','policy_watch_truth','telegram_context_routing_truth','runtime_observer_truth']; assert all(item in text for item in required), text"
+        ]
+      ]
+    },
+    {
+      "task_id": "separate_truth_health_and_run_state",
+      "title": "Separate truth, health, and run state cleanly",
+      "summary": "Make the output model explicit so machine truth, machine health, and loop-run metadata do not mix responsibilities.",
+      "guidance": "Ensure the spec clearly separates three kinds of machine output: truth state, health state, and run or alignment state. Remove cases where update metadata or notification metadata are stored inside health state without explanation.",
+      "target_paths": [
+        "docs/specs/server3-dream-loop.md"
+      ],
+      "verification_commands": [
+        [
+          "python3",
+          "-c",
+          "from pathlib import Path; text=Path('${REPO_ROOT}/docs/specs/server3-dream-loop.md').read_text(encoding='utf-8'); assert 'run state' in text.lower() or 'alignment state' in text.lower(), text; assert 'latest_health_state.json' in text and 'latest_truth_state.json' in text, text"
+        ]
+      ]
+    },
+    {
+      "task_id": "align_warning_trigger_model",
+      "title": "Align stale-context warning triggers with machine truth",
+      "summary": "Resolve whether stale-context warnings follow changes in human-readable files, structured truth state, or a dedicated truth fingerprint, and make the rule explicit.",
+      "guidance": "The spec currently leans toward structured truth being primary, so the warning trigger should probably follow a structured truth fingerprint or another machine-truth signal rather than wording-only edits in human summary files. Make the design explicit and consistent.",
+      "target_paths": [
+        "docs/specs/server3-dream-loop.md"
+      ],
+      "verification_commands": [
+        [
+          "python3",
+          "-c",
+          "from pathlib import Path; text=Path('${REPO_ROOT}/docs/specs/server3-dream-loop.md').read_text(encoding='utf-8').lower(); assert 'structured truth fingerprint' in text or 'truth-state fingerprint' in text or 'machine-truth fingerprint' in text, text"
+        ]
+      ]
+    },
+    {
+      "task_id": "final_consistency_pass",
+      "title": "Run a final consistency pass over the spec",
+      "summary": "Remove contradictions and stale wording across the full dream-loop spec after the structural changes land.",
+      "guidance": "Read the full spec end to end and tighten any sections that still conflict with the structured-truth-first model, the strict registry, the concrete checks table, the split output model, or the warning-trigger model. Keep unresolved decisions explicit instead of leaving accidental ambiguity.",
+      "target_paths": [
+        "docs/specs/server3-dream-loop.md"
+      ],
+      "verification_commands": [
+        [
+          "python3",
+          "-c",
+          "from pathlib import Path; text=Path('${REPO_ROOT}/docs/specs/server3-dream-loop.md').read_text(encoding='utf-8'); banned=['compare observed truth against declared truth','saved summary truth']; assert all(item not in text for item in banned), text"
+        ]
+      ]
+    }
+  ]
+}

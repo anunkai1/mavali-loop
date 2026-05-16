@@ -58,6 +58,12 @@ class CampaignTask:
 
 
 @dataclass(frozen=True)
+class CompletionReviewSpec:
+    guidance: str
+    max_followup_campaigns: int = 0
+
+
+@dataclass(frozen=True)
 class CampaignSpec:
     campaign_id: str
     title: str
@@ -70,6 +76,8 @@ class CampaignSpec:
     executor_cmd: Optional[List[str]] = None
     legacy_state_dirs: Optional[List[str]] = None
     allowed_dirty_paths: Optional[List[str]] = None
+    completion_review: Optional[CompletionReviewSpec] = None
+    source_path: str = ""
 
 
 @dataclass(frozen=True)
@@ -225,6 +233,21 @@ def parse_task(item: object, *, index: int) -> CampaignTask:
     )
 
 
+def parse_completion_review(raw: object) -> Optional[CompletionReviewSpec]:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("completion_review must be an object")
+    guidance = str(raw.get("guidance") or "").strip()
+    if not guidance:
+        raise ValueError("completion_review.guidance must not be empty")
+    max_followup_campaigns = max(0, int(raw.get("max_followup_campaigns") or 0))
+    return CompletionReviewSpec(
+        guidance=guidance,
+        max_followup_campaigns=max_followup_campaigns,
+    )
+
+
 def load_campaign_spec(path: str) -> CampaignSpec:
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
@@ -252,6 +275,8 @@ def load_campaign_spec(path: str) -> CampaignSpec:
         executor_cmd=require_string_list(executor_cmd, "executor_cmd") or None,
         legacy_state_dirs=require_string_list(raw.get("legacy_state_dirs", []), "legacy_state_dirs") or None,
         allowed_dirty_paths=require_string_list(raw.get("allowed_dirty_paths", []), "allowed_dirty_paths") or None,
+        completion_review=parse_completion_review(raw.get("completion_review")),
+        source_path=str(Path(path).resolve()),
     )
 
 
@@ -718,6 +743,210 @@ def build_prompt(spec: CampaignSpec, task: CampaignTask, task_state: Dict[str, o
     )
 
 
+def extract_final_output_text(codex_stdout: str) -> str:
+    last_text = ""
+    for line in codex_stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        item = payload.get("item") if isinstance(payload, dict) else None
+        if isinstance(item, dict) and item.get("type") == "agent_message":
+            text = str(item.get("text") or "").strip()
+            if text:
+                last_text = text
+            continue
+        response_payload = payload.get("payload") if isinstance(payload, dict) else None
+        if not isinstance(response_payload, dict):
+            continue
+        if response_payload.get("type") != "message":
+            continue
+        content = response_payload.get("content")
+        if not isinstance(content, list):
+            continue
+        text_parts: List[str] = []
+        for chunk in content:
+            if not isinstance(chunk, dict):
+                continue
+            if chunk.get("type") == "output_text":
+                text_parts.append(str(chunk.get("text") or ""))
+        joined = "".join(text_parts).strip()
+        if joined:
+            last_text = joined
+    return last_text
+
+
+def strip_json_fence(text: str) -> str:
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        stripped = "\n".join(lines).strip()
+    return stripped
+
+
+def build_completion_review_prompt(spec: CampaignSpec, review: CompletionReviewSpec, *, remaining_followups: int) -> str:
+    repo_root = campaign_repo_root(spec)
+    return (
+        "Mavali Loop completion review.\n\n"
+        "You are reviewing whether the campaign's end goal is actually achieved, not just whether the listed tasks are completed.\n"
+        f"Campaign: {spec.campaign_id}\n"
+        f"Campaign title: {spec.title}\n"
+        f"Campaign summary: {spec.summary}\n"
+        f"Repository root: {repo_root}\n"
+        f"Remaining automatic follow-up campaigns allowed after this review: {remaining_followups}\n\n"
+        "Review guidance:\n"
+        f"{review.guidance}\n\n"
+        "Rules:\n"
+        "- Do not edit files.\n"
+        "- Do not commit or push.\n"
+        "- Inspect the repository and current outputs, then decide whether the campaign reached its real end goal.\n"
+        "- If it is good enough to stop, return a JSON object with status=ready.\n"
+        "- If more bounded work is still required, return a JSON object with status=followup_required and a concrete follow-up campaign.\n"
+        "- The follow-up campaign must be small, bounded, and directly focused on the remaining gap.\n"
+        "- Every follow-up task must include target_paths and verification_commands.\n\n"
+        "Return JSON only, no prose, using one of these shapes:\n"
+        '{"status":"ready","summary":"short reason"}\n'
+        "or\n"
+        '{"status":"followup_required","summary":"short reason","campaign":{"title":"...","summary":"...","tasks":[{"task_id":"...","title":"...","summary":"...","guidance":"...","target_paths":["..."],"verification_commands":[["python3","-c","..."]]}]}}\n'
+    )
+
+
+def followup_campaign_output_path(spec: CampaignSpec, index: int) -> Path:
+    if spec.source_path:
+        source = Path(spec.source_path)
+        return source.with_name(f"{source.stem}__followup_{index}.json")
+    repo_root = campaign_repo_root(spec)
+    return repo_root / f"{campaign_slug(spec.campaign_id)}__followup_{index}.json"
+
+
+def serialize_campaign_spec(spec: CampaignSpec) -> Dict[str, object]:
+    payload: Dict[str, object] = {
+        "campaign_id": spec.campaign_id,
+        "title": spec.title,
+        "summary": spec.summary,
+        "repo_root": spec.repo_root,
+        "default_max_attempts_per_task": spec.default_max_attempts_per_task,
+        "commit_prefix": spec.commit_prefix,
+        "notify_prefix": spec.notify_prefix,
+        "allowed_dirty_paths": list(spec.allowed_dirty_paths or []),
+        "legacy_state_dirs": list(spec.legacy_state_dirs or []),
+        "tasks": [
+            {
+                "task_id": task.task_id,
+                "title": task.title,
+                "summary": task.summary,
+                "guidance": task.guidance,
+                "target_paths": list(task.target_paths),
+                "verification_commands": [list(command) for command in task.verification_commands],
+                "on_success_commands": [list(command) for command in task.on_success_commands],
+                "on_failure_commands": [list(command) for command in task.on_failure_commands],
+            }
+            for task in spec.tasks
+        ],
+    }
+    if spec.executor_cmd:
+        payload["executor_cmd"] = list(spec.executor_cmd)
+    if spec.completion_review:
+        payload["completion_review"] = {
+            "guidance": spec.completion_review.guidance,
+            "max_followup_campaigns": spec.completion_review.max_followup_campaigns,
+        }
+    return payload
+
+
+def write_campaign_spec(spec: CampaignSpec, path: Path) -> None:
+    payload = serialize_campaign_spec(spec)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+
+
+def build_followup_campaign_spec(
+    parent_spec: CampaignSpec,
+    review_payload: Dict[str, object],
+    *,
+    followup_index: int,
+    remaining_followups: int,
+) -> CampaignSpec:
+    campaign_payload = review_payload.get("campaign")
+    if not isinstance(campaign_payload, dict):
+        raise ValueError("followup review result must include a campaign object")
+    raw_tasks = campaign_payload.get("tasks")
+    if not isinstance(raw_tasks, list) or not raw_tasks:
+        raise ValueError("followup campaign must include a non-empty tasks list")
+    tasks = [parse_task(item, index=index) for index, item in enumerate(raw_tasks)]
+    suffix = str(campaign_payload.get("campaign_id_suffix") or f"followup_{followup_index}").strip()
+    campaign_id = f"{parent_spec.campaign_id}_{campaign_slug(suffix)}"
+    completion_review = parent_spec.completion_review
+    if completion_review is not None:
+        completion_review = CompletionReviewSpec(
+            guidance=completion_review.guidance,
+            max_followup_campaigns=max(0, remaining_followups),
+        )
+    return CampaignSpec(
+        campaign_id=campaign_id,
+        title=require_string(campaign_payload.get("title") or f"{parent_spec.title} Follow-Up", "followup.title"),
+        summary=str(campaign_payload.get("summary") or parent_spec.summary),
+        tasks=tasks,
+        repo_root=parent_spec.repo_root,
+        default_max_attempts_per_task=parent_spec.default_max_attempts_per_task,
+        commit_prefix=parent_spec.commit_prefix,
+        notify_prefix=parent_spec.notify_prefix,
+        executor_cmd=list(parent_spec.executor_cmd) if parent_spec.executor_cmd else None,
+        legacy_state_dirs=[],
+        allowed_dirty_paths=list(parent_spec.allowed_dirty_paths or []),
+        completion_review=completion_review,
+        source_path=str(followup_campaign_output_path(parent_spec, followup_index).resolve()),
+    )
+
+
+def run_completion_review(
+    spec: CampaignSpec,
+    paths: LoopPaths,
+    *,
+    remaining_followups: int,
+) -> Optional[CampaignSpec]:
+    review = spec.completion_review
+    if review is None:
+        return None
+    prompt = build_completion_review_prompt(spec, review, remaining_followups=remaining_followups)
+    worktree_before = git_status_entries(spec, paths)
+    codex_proc = run_command_capture(executor_command(spec), cwd=campaign_repo_root(spec), input_text=prompt)
+    worktree_after = git_status_entries(spec, paths)
+    changed_files = changed_files_since(worktree_before, worktree_after)
+    if changed_files:
+        restore_paths(spec, changed_files)
+        raise RuntimeError("completion review must not modify the worktree")
+    if codex_proc.returncode != 0:
+        raise RuntimeError("completion review failed")
+    final_text = strip_json_fence(extract_final_output_text(codex_proc.stdout))
+    payload = json.loads(final_text)
+    if not isinstance(payload, dict):
+        raise ValueError("completion review must return a JSON object")
+    status = str(payload.get("status") or "").strip()
+    if status == "ready":
+        return None
+    if status != "followup_required":
+        raise ValueError("completion review status must be ready or followup_required")
+    if remaining_followups <= 0:
+        raise RuntimeError("completion review requested a follow-up campaign after the limit was exhausted")
+    followup_index = max(1, review.max_followup_campaigns - remaining_followups + 1)
+    next_spec = build_followup_campaign_spec(
+        spec,
+        payload,
+        followup_index=followup_index,
+        remaining_followups=remaining_followups - 1,
+    )
+    write_campaign_spec(next_spec, Path(next_spec.source_path))
+    return next_spec
+
+
 def run_verification_commands(spec: CampaignSpec, commands: Sequence[Sequence[str]]) -> List[VerificationResult]:
     results: List[VerificationResult] = []
     for command in commands:
@@ -1157,7 +1386,12 @@ def maybe_send_completion_report(spec: CampaignSpec, paths: LoopPaths, state: Di
     save_state(paths, state)
 
 
-def run_loop(spec: CampaignSpec, *, max_attempts_per_task: Optional[int] = None) -> int:
+def run_loop(
+    spec: CampaignSpec,
+    *,
+    max_attempts_per_task: Optional[int] = None,
+    remaining_followups: Optional[int] = None,
+) -> int:
     paths = state_paths_for_campaign(spec)
     state = load_state(spec, paths)
     state["campaign_id"] = spec.campaign_id
@@ -1173,6 +1407,17 @@ def run_loop(spec: CampaignSpec, *, max_attempts_per_task: Optional[int] = None)
     )
     signal_handlers = install_signal_handlers()
     attempt_budget = max_attempts_per_task or spec.default_max_attempts_per_task
+    followup_budget = remaining_followups
+    if followup_budget is None:
+        followup_budget = spec.completion_review.max_followup_campaigns if spec.completion_review else 0
+
+    def clear_followup_state() -> None:
+        state.pop("followup_campaign_path", None)
+        state.pop("followup_campaign_id", None)
+
+    clear_followup_state()
+    state["updated_at_utc"] = now_utc().isoformat()
+    save_state(paths, state)
 
     try:
         for index, task in enumerate(spec.tasks, start=1):
@@ -1234,6 +1479,32 @@ def run_loop(spec: CampaignSpec, *, max_attempts_per_task: Optional[int] = None)
         state["last_run_finished_at_utc"] = now_utc().isoformat()
         save_state(paths, state)
         print(render_status(spec, state))
+        try:
+            next_spec = run_completion_review(spec, paths, remaining_followups=followup_budget)
+        except Exception:
+            state["run_status"] = "failed"
+            state["last_run_finished_at_utc"] = now_utc().isoformat()
+            state["updated_at_utc"] = now_utc().isoformat()
+            save_state(paths, state)
+            raise
+        if next_spec is not None:
+            state["followup_campaign_path"] = next_spec.source_path
+            state["followup_campaign_id"] = next_spec.campaign_id
+            state["updated_at_utc"] = now_utc().isoformat()
+            save_state(paths, state)
+            child_rc = run_loop(
+                next_spec,
+                max_attempts_per_task=max_attempts_per_task,
+                remaining_followups=max(0, followup_budget - 1),
+            )
+            if child_rc == 0:
+                clear_followup_state()
+                state["updated_at_utc"] = now_utc().isoformat()
+                save_state(paths, state)
+            return child_rc
+        clear_followup_state()
+        state["updated_at_utc"] = now_utc().isoformat()
+        save_state(paths, state)
         maybe_send_completion_report(spec, paths, state, exit_code=0)
         return 0
     finally:
